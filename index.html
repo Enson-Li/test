@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <title>高安全性筆壓電子簽章系統</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <style>
+        :root { --primary: #007bff; --success: #28a745; }
+        body { font-family: -apple-system, sans-serif; background: #f4f7f9; display: flex; flex-direction: column; align-items: center; padding: 20px; margin: 0; }
+        .card { background: white; padding: 20px; border-radius: 12px; box-shadow: 0 8px 30px rgba(0,0,0,0.1); max-width: 680px; width: 100%; text-align: center; }
+        
+        /* 核心整合容器 */
+        .viewport-wrapper {
+            position: relative;
+            width: 100%;
+            aspect-ratio: 4 / 3;
+            background: #000;
+            border-radius: 8px;
+            overflow: hidden;
+            margin: 20px 0;
+            display: none; /* 啟動後顯示 */
+            touch-action: none; /* 禁用瀏覽器手勢，確保 Pointer 事件流暢 */
+        }
+
+        #video { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+        #sig-canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 10; cursor: crosshair; }
+
+        .btn { padding: 12px 28px; font-size: 16px; font-weight: bold; border: none; border-radius: 50px; cursor: pointer; transition: 0.3s; color: white; margin: 5px; }
+        .btn-start { background: var(--success); }
+        .btn-complete { background: var(--primary); display: none; }
+        
+        #result-area { display: none; width: 100%; }
+        .final-img { width: 100%; border-radius: 8px; border: 2px solid #ddd; margin-top: 15px; }
+        .info-text { font-size: 14px; color: #666; margin-top: 10px; }
+    </style>
+</head>
+<body>
+
+<div class="card">
+    <h2>高安全性筆壓簽章系統</h2>
+    <p id="status-msg">支援壓力感應與 GPS 位置紀錄</p>
+
+    <button id="btn-start" class="btn btn-start">啟動安全簽署流程</button>
+
+    <div id="container" class="viewport-wrapper">
+        <video id="video" autoplay playsinline></video>
+        <canvas id="sig-canvas" width="640" height="480"></canvas>
+    </div>
+
+    <button id="btn-complete" class="btn btn-complete">完成簽署並合成存證圖</button>
+
+    <div id="result-area">
+        <h3>產製完成的存證文件 (包含筆壓特徵)</h3>
+        <img id="final-image" class="final-img">
+        <div class="info-text">
+            * 圖片已封裝人像、筆跡粗細特徵、GPS 座標與時間。
+        </div>
+        <button onclick="location.reload()" style="margin-top:20px; background:none; border:none; color:var(--primary); cursor:pointer; text-decoration:underline;">重新操作</button>
+    </div>
+</div>
+
+<script>
+    const btnStart = document.getElementById('btn-start');
+    const btnComplete = document.getElementById('btn-complete');
+    const container = document.getElementById('container');
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('sig-canvas');
+    const ctx = canvas.getContext('2d');
+    const finalImg = document.getElementById('final-image');
+    const resultArea = document.getElementById('result-area');
+    const statusMsg = document.getElementById('status-msg');
+
+    let stream = null;
+    let isDrawing = false;
+    let currentCoords = "取得中...";
+
+    // --- 1. GPS 座標獲取 ---
+    async function fetchGPS() {
+        if (!navigator.geolocation) return "不支援 GPS";
+        return new Promise((resolve) => {
+            navigator.geolocation.getCurrentPosition(
+                (pos) => resolve(`${pos.coords.latitude.toFixed(6)}, ${pos.coords.longitude.toFixed(6)}`),
+                () => resolve("無法取得 GPS (未授權或訊號弱)"),
+                { enableHighAccuracy: true, timeout: 5000 }
+            );
+        });
+    }
+
+    // --- 2. 啟動系統 ---
+    btnStart.addEventListener('click', async () => {
+        try {
+            statusMsg.innerText = "正在初始化相機與位置...";
+            const [videoStream, gps] = await Promise.all([
+                navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" } }),
+                fetchGPS()
+            ]);
+            
+            stream = videoStream;
+            video.srcObject = stream;
+            currentCoords = gps;
+
+            btnStart.style.display = 'none';
+            container.style.display = 'block';
+            btnComplete.style.display = 'inline-block';
+            statusMsg.innerText = "請在畫面上方進行簽名 (支援筆壓)";
+            
+            initPointerDrawing();
+        } catch (err) {
+            alert("啟動失敗：請確保在 HTTPS 環境下並授權相機權限。");
+            statusMsg.innerText = "啟動失敗，請重新整理頁面。";
+        }
+    });
+
+    // --- 3. 核心筆壓繪圖邏輯 (Pointer Events) ---
+    function initPointerDrawing() {
+        ctx.strokeStyle = "#FF0000"; // 紅色利於 OCR 與視覺辨識
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+
+        const getPos = (e) => {
+            const rect = canvas.getBoundingClientRect();
+            return {
+                x: (e.clientX - rect.left) * (canvas.width / rect.width),
+                y: (e.clientY - rect.top) * (canvas.height / rect.height)
+            };
+        };
+
+        // 按下
+        canvas.addEventListener('pointerdown', (e) => {
+            isDrawing = true;
+            const p = getPos(e);
+            ctx.beginPath();
+            ctx.moveTo(p.x, p.y);
+            // 避免右鍵或長按選單
+            canvas.setPointerCapture(e.pointerId);
+        });
+
+        // 移動 (處理筆壓)
+        canvas.addEventListener('pointermove', (e) => {
+            if (!isDrawing) return;
+            
+            const p = getPos(e);
+            
+            /* 筆壓運算：
+               e.pressure 在支援設備為 0.0 ~ 1.0。
+               如果不支援(如普通滑鼠)，通常固定為 0.5。
+            */
+            const pressure = e.pressure > 0 ? e.pressure : 0.5;
+            
+            // 線條寬度隨壓力變化 (基礎 1.5px + 壓力加成 10px)
+            ctx.lineWidth = 1.5 + (pressure * 10);
+            
+            ctx.lineTo(p.x, p.y);
+            ctx.stroke();
+            
+            // 為了讓粗細變化即時且圓滑，每一段移動後重新開始路徑
+            ctx.beginPath();
+            ctx.moveTo(p.x, p.y);
+        });
+
+        // 放開
+        const stop = (e) => {
+            isDrawing = false;
+            if (e) canvas.releasePointerCapture(e.pointerId);
+        };
+
+        canvas.addEventListener('pointerup', stop);
+        canvas.addEventListener('pointercancel', stop);
+    }
+
+    // --- 4. 合併與浮水印 ---
+    btnComplete.addEventListener('click', async () => {
+        const tempCanvas = document.createElement('canvas');
+        tempCanvas.width = canvas.width;
+        tempCanvas.height = canvas.height;
+        const tCtx = tempCanvas.getContext('2d');
+
+        // A. 畫入底層影像
+        tCtx.drawImage(video, 0, 0, tempCanvas.width, tempCanvas.height);
+        
+        // B. 疊加簽名筆跡
+        tCtx.drawImage(canvas, 0, 0);
+
+        // C. 加入 GPS 與時間浮水印 (黃色陰影字體)
+        const timestamp = new Date().toLocaleString('zh-TW', { hour12: false });
+        const watermark = `📍 GPS: ${currentCoords} | 📅 ${timestamp}`;
+        
+        tCtx.font = "bold 18px Arial";
+        tCtx.shadowColor = "black";
+        tCtx.shadowBlur = 4;
+        tCtx.fillStyle = "#FFFF00";
+        tCtx.fillText(watermark, 20, tempCanvas.height - 25);
+
+        // D. 輸出圖檔
+        finalImg.src = tempCanvas.toDataURL('image/png');
+        
+        // 清理資源
+        if (stream) stream.getTracks().forEach(t => t.stop());
+        container.style.display = 'none';
+        btnComplete.style.display = 'none';
+        resultArea.style.display = 'block';
+        statusMsg.innerText = "簽署存證已完成產製";
+    });
+</script>
+
+</body>
+</html>
